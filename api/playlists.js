@@ -1,54 +1,101 @@
 import express from "express";
-const router = express.Router();
-export default router;
+import { requireUser } from "../middleware/auth.js";
+import db from "#db/client";
 
-import {
-  createPlaylist,
-  getPlaylistById,
-  getPlaylists,
-} from "#db/queries/playlists";
-import { createPlaylistTrack } from "#db/queries/playlists_tracks";
-import { getTracksByPlaylistId } from "#db/queries/tracks";
+const playlistsRouter = express.Router();
 
-router.get("/", async (req, res) => {
-  const playlists = await getPlaylists();
-  res.send(playlists);
+// Apply authentication to ALL playlist routes
+playlistsRouter.use(requireUser);
+
+// GET /playlists - Only get playlists owned by the logged-in user
+playlistsRouter.get("/", async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      "SELECT * FROM playlists WHERE user_id = $1",
+      [req.user.id],
+    );
+    res.status(200).json(rows);
+  } catch (error) {
+    next(error);
+  }
 });
 
-router.post("/", async (req, res) => {
-  if (!req.body) return res.status(400).send("Request body is required.");
-
+// POST /playlists - Set ownership to req.user.id
+playlistsRouter.post("/", async (req, res, next) => {
   const { name, description } = req.body;
-  if (!name || !description)
-    return res.status(400).send("Request body requires: name, description");
-
-  const playlist = await createPlaylist(name, description);
-  res.status(201).send(playlist);
+  try {
+    const {
+      rows: [playlist],
+    } = await db.query(
+      "INSERT INTO playlists (name, description, user_id) VALUES ($1, $2, $3) RETURNING *",
+      [name, description, req.user.id],
+    );
+    res.status(201).json(playlist);
+  } catch (error) {
+    next(error);
+  }
 });
 
-router.param("id", async (req, res, next, id) => {
-  const playlist = await getPlaylistById(id);
-  if (!playlist) return res.status(404).send("Playlist not found.");
+// Helper middleware to check playlist ownership
+async function verifyPlaylistOwner(req, res, next) {
+  const { id } = req.params;
+  try {
+    const {
+      rows: [playlist],
+    } = await db.query("SELECT * FROM playlists WHERE id = $1", [id]);
+    if (!playlist) {
+      return res.status(404).send("Playlist not found");
+    }
+    if (playlist.user_id !== req.user.id) {
+      return res.status(403).send("Forbidden: You do not own this playlist");
+    }
+    req.playlist = playlist;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
 
-  req.playlist = playlist;
-  next();
+// GET /playlists/:id
+playlistsRouter.get("/:id", verifyPlaylistOwner, async (req, res) => {
+  res.status(200).json(req.playlist);
 });
 
-router.get("/:id", (req, res) => {
-  res.send(req.playlist);
-});
+// POST /playlists/:id/tracks
+playlistsRouter.post(
+  "/:id/tracks",
+  verifyPlaylistOwner,
+  async (req, res, next) => {
+    const { trackId } = req.body;
+    try {
+      await db.query(
+        "INSERT INTO playlists_tracks (playlist_id, track_id) VALUES ($1, $2)",
+        [req.params.id, trackId],
+      );
+      res.sendStatus(201);
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
-router.get("/:id/tracks", async (req, res) => {
-  const tracks = await getTracksByPlaylistId(req.playlist.id);
-  res.send(tracks);
-});
+// GET /playlists/:id/tracks
+playlistsRouter.get(
+  "/:id/tracks",
+  verifyPlaylistOwner,
+  async (req, res, next) => {
+    try {
+      const { rows } = await db.query(
+        `SELECT tracks.* FROM tracks 
+       JOIN playlists_tracks ON tracks.id = playlists_tracks.track_id 
+       WHERE playlists_tracks.playlist_id = $1`,
+        [req.params.id],
+      );
+      res.status(200).json(rows);
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
-router.post("/:id/tracks", async (req, res) => {
-  if (!req.body) return res.status(400).send("Request body is required.");
-
-  const { trackId } = req.body;
-  if (!trackId) return res.status(400).send("Request body requires: trackId");
-
-  const playlistTrack = await createPlaylistTrack(req.playlist.id, trackId);
-  res.status(201).send(playlistTrack);
-});
+export default playlistsRouter;
